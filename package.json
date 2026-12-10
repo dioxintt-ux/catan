@@ -1,0 +1,19 @@
+{
+  "name": "catan-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "dev:server": "npm run dev --workspace=@catan/server",
+    "dev:web": "npm run dev --workspace=@catan/web",
+    "build": "npm run build --workspace=@catan/engine && npm run build --workspace=@catan/server && npm run build --workspace=@catan/web",
+    "test": "npm run test --workspace=@catan/engine",
+    "typecheck": "npm run typecheck --workspace=@catan/engine && npm run typecheck --workspace=@catan/server && npm run typecheck --workspace=@catan/web"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  }
+}
