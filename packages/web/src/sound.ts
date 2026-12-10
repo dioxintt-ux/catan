@@ -1,8 +1,39 @@
-// Studio-grade procedural tabletop Foley synthesizer (Web Audio API, 0ms latency, offline-ready)
+// Real CC0 studio tabletop audio engine (Web Audio API buffer cache, 0ms latency, iOS Safari safe)
+
+type SoundKey =
+  | 'dice1'
+  | 'dice2'
+  | 'dice3'
+  | 'wood1'
+  | 'wood2'
+  | 'card1'
+  | 'card2'
+  | 'trade'
+  | 'robber'
+  | 'click'
+  | 'turn'
+  | 'win';
+
+const SOUND_KEYS: SoundKey[] = [
+  'dice1',
+  'dice2',
+  'dice3',
+  'wood1',
+  'wood2',
+  'card1',
+  'card2',
+  'trade',
+  'robber',
+  'click',
+  'turn',
+  'win',
+];
 
 class SoundEngine {
   private ctx: AudioContext | null = null;
-  private noiseBuf: AudioBuffer | null = null;
+  private buffers = new Map<SoundKey, AudioBuffer>();
+  private loading = new Map<SoundKey, Promise<AudioBuffer | null>>();
+  private preloaded = false;
   private muted: boolean;
 
   constructor() {
@@ -33,196 +64,95 @@ class SoundEngine {
     if (this.ctx.state === 'suspended') {
       this.ctx.resume().catch(() => {});
     }
+    if (!this.preloaded) {
+      this.preloaded = true;
+      for (const k of SOUND_KEYS) {
+        void this.loadBuffer(k);
+      }
+    }
     return this.ctx;
   }
 
-  private getNoiseBuffer(ctx: AudioContext): AudioBuffer {
-    if (this.noiseBuf && this.noiseBuf.sampleRate === ctx.sampleRate) return this.noiseBuf;
-    const len = Math.floor(ctx.sampleRate * 0.5);
-    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-    const data = buf.getChannelData(0);
-    for (let i = 0; i < len; i++) {
-      data[i] = Math.random() * 2 - 1;
+  private loadBuffer(key: SoundKey): Promise<AudioBuffer | null> {
+    const existing = this.buffers.get(key);
+    if (existing) return Promise.resolve(existing);
+    const inflight = this.loading.get(key);
+    if (inflight) return inflight;
+
+    const ctx = this.ctx;
+    if (!ctx) return Promise.resolve(null);
+
+    const p = fetch(`/sounds/${key}.mp3`)
+      .then((r) => (r.ok ? r.arrayBuffer() : null))
+      .then((ab) => (ab ? ctx.decodeAudioData(ab) : null))
+      .then((decoded) => {
+        if (decoded) this.buffers.set(key, decoded);
+        return decoded;
+      })
+      .catch(() => null);
+
+    this.loading.set(key, p);
+    return p;
+  }
+
+  private playSample(key: SoundKey, volume = 0.75, pitchJitter = 0.05): void {
+    const ctx = this.getCtx();
+    if (!ctx) return;
+
+    const playNow = (buf: AudioBuffer | null) => {
+      if (!buf || !this.ctx || this.muted) return;
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      src.playbackRate.value = 1 + (Math.random() * 2 - 1) * pitchJitter;
+      const gain = this.ctx.createGain();
+      gain.gain.value = volume;
+      src.connect(gain);
+      gain.connect(this.ctx.destination);
+      src.start(0);
+    };
+
+    const cached = this.buffers.get(key);
+    if (cached) {
+      playNow(cached);
+    } else {
+      void this.loadBuffer(key).then(playNow);
     }
-    this.noiseBuf = buf;
-    return buf;
   }
 
-  private woodKnock(ctx: AudioContext, at: number, pitchScale: number, volume: number): void {
-    // Low resonant wood body
-    const osc = ctx.createOscillator();
-    const bodyGain = ctx.createGain();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(240 * pitchScale, at);
-    osc.frequency.exponentialRampToValueAtTime(82 * pitchScale, at + 0.065);
-    bodyGain.gain.setValueAtTime(volume, at);
-    bodyGain.gain.exponentialRampToValueAtTime(0.001, at + 0.08);
-    osc.connect(bodyGain);
-    bodyGain.connect(ctx.destination);
-    osc.start(at);
-    osc.stop(at + 0.085);
-
-    // Crisp wood transient click via bandpass filtered noise
-    const src = ctx.createBufferSource();
-    src.buffer = this.getNoiseBuffer(ctx);
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.setValueAtTime(1400 * pitchScale, at);
-    filter.Q.setValueAtTime(2.6, at);
-    const nGain = ctx.createGain();
-    nGain.gain.setValueAtTime(volume * 0.8, at);
-    nGain.gain.exponentialRampToValueAtTime(0.001, at + 0.025);
-    src.connect(filter);
-    filter.connect(nGain);
-    nGain.connect(ctx.destination);
-    src.start(at);
-    src.stop(at + 0.03);
-  }
-
-  /** Heavy wooden piece placed onto cardboard tabletop */
   playWoodPlace(): void {
-    const ctx = this.getCtx();
-    if (!ctx) return;
-    const jitter = 0.94 + Math.random() * 0.12;
-    this.woodKnock(ctx, ctx.currentTime, jitter, 0.28);
+    const key: SoundKey = Math.random() < 0.5 ? 'wood1' : 'wood2';
+    this.playSample(key, 0.8, 0.06);
   }
 
-  /** Realistic rolling dice tumble with diminishing bounces */
   playDiceRoll(): void {
-    const ctx = this.getCtx();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const hits: Array<[number, number, number]> = [
-      [0.02, 1.35, 0.16],
-      [0.09, 1.55, 0.19],
-      [0.19, 1.22, 0.17],
-      [0.32, 1.48, 0.14],
-      [0.46, 1.15, 0.12],
-      [0.62, 1.32, 0.09],
-      [0.76, 1.18, 0.06],
-    ];
-    for (const [offset, pitch, vol] of hits) {
-      this.woodKnock(ctx, now + offset, pitch * (0.95 + Math.random() * 0.1), vol);
-    }
+    const pool: SoundKey[] = ['dice1', 'dice2', 'dice3'];
+    const key = pool[Math.floor(Math.random() * pool.length)];
+    this.playSample(key, 0.85, 0.04);
   }
 
-  /** Paper card swish when receiving resources */
   playCardDeal(): void {
-    const ctx = this.getCtx();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const src = ctx.createBufferSource();
-    src.buffer = this.getNoiseBuffer(ctx);
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'highpass';
-    filter.frequency.setValueAtTime(2200, now);
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(0.08, now + 0.025);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
-    src.connect(filter);
-    filter.connect(gain);
-    gain.connect(ctx.destination);
-    src.start(now);
-    src.stop(now + 0.1);
+    const key: SoundKey = Math.random() < 0.5 ? 'card1' : 'card2';
+    this.playSample(key, 0.55, 0.06);
   }
 
-  /** Crisp coin chime on trade */
   playTrade(): void {
-    const ctx = this.getCtx();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    [880, 1174.66, 1318.51].forEach((freq, i) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, now + i * 0.065);
-      gain.gain.setValueAtTime(0.11, now + i * 0.065);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.065 + 0.24);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now + i * 0.065);
-      osc.stop(now + i * 0.065 + 0.25);
-    });
+    this.playSample('trade', 0.75, 0.03);
   }
 
-  /** Heavy ominous thud for robber / 7 */
   playRobber(): void {
-    const ctx = this.getCtx();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    this.woodKnock(ctx, now, 0.55, 0.3);
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sawtooth';
-    const lp = ctx.createBiquadFilter();
-    lp.type = 'lowpass';
-    lp.frequency.setValueAtTime(420, now);
-    osc.frequency.setValueAtTime(145, now);
-    osc.frequency.exponentialRampToValueAtTime(72, now + 0.28);
-    gain.gain.setValueAtTime(0.11, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
-    osc.connect(lp);
-    lp.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.32);
+    this.playSample('robber', 0.85, 0.04);
   }
 
-  /** Warm marimba chime for your turn */
   playTurnStart(): void {
-    const ctx = this.getCtx();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    [523.25, 659.25].forEach((freq, i) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, now + i * 0.09);
-      gain.gain.setValueAtTime(0.13, now + i * 0.09);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.09 + 0.26);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now + i * 0.09);
-      osc.stop(now + i * 0.09 + 0.28);
-    });
+    this.playSample('turn', 0.55, 0.02);
   }
 
-  /** Subtle pop for table reactions */
   playReaction(): void {
-    const ctx = this.getCtx();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(420, now);
-    osc.frequency.exponentialRampToValueAtTime(760, now + 0.07);
-    gain.gain.setValueAtTime(0.09, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.1);
+    this.playSample('click', 0.65, 0.06);
   }
 
-  /** Victory chord fanfare */
   playWin(): void {
-    const ctx = this.getCtx();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    [523.25, 659.25, 783.99, 1046.5, 1318.5].forEach((freq, i) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(freq, now + i * 0.09);
-      gain.gain.setValueAtTime(0.14, now + i * 0.09);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.09 + 0.45);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now + i * 0.09);
-      osc.stop(now + i * 0.09 + 0.48);
-    });
+    this.playSample('win', 0.85, 0);
   }
 }
 

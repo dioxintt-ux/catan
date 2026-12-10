@@ -493,6 +493,15 @@ export const App: React.FC = () => {
           >
             <SoundIcon muted={muted} className="w-4 h-4" />
           </button>
+          <button
+            onClick={() => {
+              if (window.confirm('Выйти из текущей партии?')) handleLeave();
+            }}
+            className="px-2.5 py-1 rounded-lg bg-slate-800/80 hover:bg-slate-700 border border-white/10 text-slate-300 hover:text-white text-xs font-medium btn-tactile"
+            title="Выйти в главное меню"
+          >
+            Выйти
+          </button>
         </div>
       </header>
 

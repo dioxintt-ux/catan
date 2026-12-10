@@ -46,16 +46,17 @@ body,
   transition: transform 180ms var(--ease-out-expo), box-shadow 180ms ease;
 }
 
+.quick-slot {
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .hand-card:hover {
     transform: translateY(-6px) scale(1.03);
   }
   .hex-interactive:hover {
     filter: brightness(1.12);
-  }
-  .quick-slot {
-    opacity: 0;
-    transition: opacity 150ms ease;
   }
   .quick-slot:hover {
     opacity: 0.92;
