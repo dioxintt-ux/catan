@@ -82,6 +82,8 @@ wss.on('connection', (ws) => {
       const msg = JSON.parse(raw.toString()) as
         | { type: 'AUTH'; roomCode: string; token: string }
         | { type: 'ACTION'; action: GameAction }
+        | { type: 'ADD_BOT' }
+        | { type: 'REACTION'; reaction: string }
         | { type: 'LEAVE' };
 
       if (msg.type === 'AUTH') {
@@ -98,6 +100,16 @@ wss.on('connection', (ws) => {
 
       if (msg.type === 'LEAVE') {
         rooms.leaveRoom(meta.roomCode, meta.playerId);
+        return;
+      }
+
+      if (msg.type === 'ADD_BOT') {
+        rooms.addBot(meta.roomCode, meta.playerId);
+        return;
+      }
+
+      if (msg.type === 'REACTION') {
+        rooms.sendReaction(meta.roomCode, meta.playerId, msg.reaction);
         return;
       }
 

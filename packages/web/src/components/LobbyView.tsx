@@ -213,10 +213,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
 interface LobbyViewProps {
   state: PublicGameState;
   onAction: (action: GameAction) => void;
+  onAddBot: () => void;
   onLeave: () => void;
 }
 
-export const LobbyView: React.FC<LobbyViewProps> = ({ state, onAction, onLeave }) => {
+export const LobbyView: React.FC<LobbyViewProps> = ({ state, onAction, onAddBot, onLeave }) => {
   const [copied, setCopied] = useState(false);
   const isHost = state.hostPlayerId === state.viewerId;
   const me = state.players.find((p) => p.id === state.viewerId);
@@ -444,15 +445,23 @@ export const LobbyView: React.FC<LobbyViewProps> = ({ state, onAction, onLeave }
         </div>
 
         {/* Footer CTA */}
-        <div className="flex gap-3">
+        <div className="flex flex-wrap gap-2.5">
+          {isHost && state.players.length < state.config.maxPlayers && (
+            <button
+              onClick={onAddBot}
+              className="px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-white/10 text-slate-100 font-semibold text-sm btn-tactile"
+            >
+              + Добавить бота
+            </button>
+          )}
           {isHost ? (
             <button
               disabled={!allReady}
               onClick={() => onAction({ type: 'START_GAME' })}
-              className="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 font-bold text-sm btn-tactile"
+              className="flex-1 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 font-bold text-sm btn-tactile"
             >
               {state.players.length < 2
-                ? 'Ждём хотя бы 2 игроков...'
+                ? 'Ждём игроков (или добавьте бота)...'
                 : allReady
                   ? 'Начать партию'
                   : 'Ждём готовности игроков...'}

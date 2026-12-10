@@ -3,11 +3,21 @@ import type { WebSocket } from 'ws';
 import {
   addPlayerToLobby,
   applyAction,
+  COSTS,
   createLobbyState,
   EngineError,
   getTotalVP,
+  getValidCityVertices,
+  getValidRoadEdges,
+  getValidRobberHexes,
+  getValidSettlementVertices,
+  getValidSetupRoadEdges,
+  getValidSetupSettlementVertices,
+  hasResources,
   removePlayerFromLobby,
+  RESOURCES,
   toPublicState,
+  totalResources,
   type GameAction,
   type GameState,
   type RoomConfig,
@@ -23,12 +33,15 @@ interface ClientConn {
 interface RoomRecord {
   state: GameState;
   tokens: Record<string, string>; // token -> playerId
+  botPlayerIds: Set<string>;
   clients: Set<ClientConn>;
   recordedWin: boolean;
   lastActivity: number;
+  botTimer: NodeJS.Timeout | null;
 }
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const BOT_NAMES = ['Бот Артур', 'Бот Ева', 'Бот Марк', 'Бот Лиза', 'Бот Ник'];
 
 function generateRoomCode(): string {
   let out = '';
@@ -49,13 +62,23 @@ export class RoomManager {
 
   constructor(private storage: Storage) {
     for (const saved of this.storage.loadActiveRooms()) {
-      for (const p of saved.state.players) p.connected = false;
+      const botIds = new Set<string>();
+      for (const p of saved.state.players) {
+        if (p.id.startsWith('bot_')) {
+          botIds.add(p.id);
+          p.connected = true;
+        } else {
+          p.connected = false;
+        }
+      }
       this.rooms.set(saved.code, {
         state: saved.state,
         tokens: saved.tokens,
+        botPlayerIds: botIds,
         clients: new Set(),
         recordedWin: saved.recordedWin,
         lastActivity: Date.now(),
+        botTimer: null,
       });
     }
     this.tickInterval = setInterval(() => this.onTick(), 1000);
@@ -63,6 +86,9 @@ export class RoomManager {
 
   destroy(): void {
     clearInterval(this.tickInterval);
+    for (const r of this.rooms.values()) {
+      if (r.botTimer) clearTimeout(r.botTimer);
+    }
   }
 
   getRoomCount(): number {
@@ -82,9 +108,11 @@ export class RoomManager {
     const record: RoomRecord = {
       state,
       tokens: { [token]: playerId },
+      botPlayerIds: new Set(),
       clients: new Set(),
       recordedWin: false,
       lastActivity: Date.now(),
+      botTimer: null,
     };
     this.rooms.set(code, record);
     this.persist(code, record);
@@ -100,7 +128,6 @@ export class RoomManager {
     const record = this.rooms.get(code);
     if (!record) throw new EngineError('Комната не найдена');
 
-    // Reconnect by token
     if (existingToken && record.tokens[existingToken]) {
       const playerId = record.tokens[existingToken];
       const player = record.state.players.find((p) => p.id === playerId);
@@ -119,6 +146,41 @@ export class RoomManager {
     return { roomCode: code, playerId, token };
   }
 
+  addBot(roomCode: string, requesterId: string): void {
+    const record = this.rooms.get(roomCode);
+    if (!record) throw new EngineError('Комната не найдена');
+    if (record.state.phase !== 'LOBBY') throw new EngineError('Ботов можно добавлять только в лобби');
+    if (record.state.hostPlayerId !== requesterId) throw new EngineError('Только хост может добавлять ботов');
+
+    const usedNames = new Set(record.state.players.map((p) => p.name));
+    const botName = BOT_NAMES.find((n) => !usedNames.has(n)) ?? `Бот ${record.state.players.length + 1}`;
+    const botId = generateId('bot');
+
+    let next = addPlayerToLobby(record.state, botId, botName);
+    next = applyAction(next, botId, { type: 'SET_READY', ready: true }, nodeCryptoRng);
+    record.state = next;
+    record.botPlayerIds.add(botId);
+    record.lastActivity = Date.now();
+    this.persist(roomCode, record);
+    this.broadcast(record);
+  }
+
+  sendReaction(roomCode: string, playerId: string, reaction: string): void {
+    const record = this.rooms.get(roomCode);
+    if (!record) return;
+    const allowed = new Set(['gg', 'nice', 'ouch', 'hurry', 'trade', 'lucky']);
+    if (!allowed.has(reaction)) return;
+    const payload = JSON.stringify({
+      type: 'REACTION',
+      playerId,
+      reaction,
+      ts: Date.now(),
+    });
+    for (const conn of record.clients) {
+      if (conn.ws.readyState === 1) conn.ws.send(payload);
+    }
+  }
+
   attachSocket(rawCode: string, token: string, ws: WebSocket): { roomCode: string; playerId: string } {
     const code = rawCode.trim().toUpperCase();
     const record = this.rooms.get(code);
@@ -133,6 +195,7 @@ export class RoomManager {
     record.lastActivity = Date.now();
 
     this.broadcast(record);
+    this.scheduleBotTurn(code, record);
     return { roomCode: code, playerId };
   }
 
@@ -163,7 +226,9 @@ export class RoomManager {
     if (!record) return;
     if (record.state.phase === 'LOBBY') {
       record.state = removePlayerFromLobby(record.state, playerId);
-      if (record.state.players.length === 0) {
+      const humansLeft = record.state.players.filter((p) => !record.botPlayerIds.has(p.id));
+      if (humansLeft.length === 0) {
+        if (record.botTimer) clearTimeout(record.botTimer);
         this.rooms.delete(roomCode);
         return;
       }
@@ -183,7 +248,6 @@ export class RoomManager {
 
     const nextState = applyAction(record.state, playerId, action, rng);
 
-    // Refresh turn timer when turn/phase changes
     const turnChanged =
       nextState.phase !== prevPhase ||
       nextState.activePlayerIndex !== prevActive ||
@@ -217,6 +281,172 @@ export class RoomManager {
 
     this.persist(roomCode, record);
     this.broadcast(record);
+    this.scheduleBotTurn(roomCode, record);
+  }
+
+  private scheduleBotTurn(code: string, record: RoomRecord): void {
+    if (record.botPlayerIds.size === 0) return;
+    if (record.botTimer) {
+      clearTimeout(record.botTimer);
+      record.botTimer = null;
+    }
+
+    const st = record.state;
+    if (st.phase === 'LOBBY' || st.phase === 'GAME_OVER') return;
+
+    // Bot responses to trade offers
+    if (st.tradeOffer) {
+      const pendingBot = Array.from(record.botPlayerIds).find(
+        (bid) => bid !== st.tradeOffer!.fromPlayerId && st.tradeOffer!.responses[bid] === 'pending',
+      );
+      if (pendingBot) {
+        record.botTimer = setTimeout(() => {
+          record.botTimer = null;
+          try {
+            const bot = record.state.players.find((p) => p.id === pendingBot);
+            const offer = record.state.tradeOffer;
+            if (!bot || !offer) return;
+            const accept = hasResources(bot.resources, offer.want);
+            this.handleAction(code, pendingBot, { type: 'RESPOND_TRADE', tradeId: offer.id, accept });
+          } catch {
+            // ignore
+          }
+        }, 700);
+        return;
+      }
+    }
+
+    // Bot discards on 7
+    if (st.phase === 'DISCARD') {
+      const botToDiscard = st.pendingDiscardPlayerIds.find((id) => record.botPlayerIds.has(id));
+      if (botToDiscard) {
+        record.botTimer = setTimeout(() => {
+          record.botTimer = null;
+          try {
+            const bot = record.state.players.find((p) => p.id === botToDiscard);
+            if (!bot) return;
+            let need = Math.floor(totalResources(bot.resources) / 2);
+            const disc = { wood: 0, brick: 0, sheep: 0, wheat: 0, ore: 0 };
+            for (const r of RESOURCES) {
+              const take = Math.min(bot.resources[r], need);
+              disc[r] = take;
+              need -= take;
+            }
+            this.handleAction(code, botToDiscard, { type: 'DISCARD_RESOURCES', resources: disc });
+          } catch {
+            // ignore
+          }
+        }, 750);
+        return;
+      }
+    }
+
+    const actingIdx =
+      st.phase === 'SPECIAL_BUILD' && st.specialBuildPlayerIndex !== null
+        ? st.specialBuildPlayerIndex
+        : st.activePlayerIndex;
+    const acting = st.players[actingIdx];
+    if (!acting || !record.botPlayerIds.has(acting.id)) return;
+
+    record.botTimer = setTimeout(() => {
+      record.botTimer = null;
+      this.executeBotStep(code, record, acting.id);
+    }, 950);
+  }
+
+  private executeBotStep(code: string, record: RoomRecord, botId: string): void {
+    const st = record.state;
+    const bot = st.players.find((p) => p.id === botId);
+    if (!bot || !st.board) return;
+
+    try {
+      if (st.phase === 'SETUP_FORWARD' || st.phase === 'SETUP_REVERSE') {
+        if (st.setupStep === 'settlement') {
+          const valid = getValidSetupSettlementVertices(st.board);
+          const pip = (n: number | null) =>
+            ({ 2: 1, 3: 2, 4: 3, 5: 4, 6: 5, 8: 5, 9: 4, 10: 3, 11: 2, 12: 1 }[n ?? 0] ?? 0);
+          valid.sort((a, b) => {
+            const sa = st.board!.vertices[a].hexIds.reduce(
+              (acc, hid) => acc + pip(st.board!.hexes[hid].numberToken),
+              0,
+            );
+            const sb = st.board!.vertices[b].hexIds.reduce(
+              (acc, hid) => acc + pip(st.board!.hexes[hid].numberToken),
+              0,
+            );
+            return sb - sa;
+          });
+          this.handleAction(code, botId, { type: 'PLACE_SETUP_SETTLEMENT', vertexId: valid[0] });
+        } else if (st.lastPlacedSettlementVertexId !== null) {
+          const edges = getValidSetupRoadEdges(st.board, st.lastPlacedSettlementVertexId);
+          this.handleAction(code, botId, { type: 'PLACE_SETUP_ROAD', edgeId: edges[0] });
+        }
+        return;
+      }
+
+      if (st.phase === 'ROLL') {
+        this.handleAction(code, botId, { type: 'ROLL_DICE' });
+        return;
+      }
+
+      if (st.phase === 'ROBBER_MOVE') {
+        const hexes = getValidRobberHexes(st, botId);
+        // Prefer hex touching an opponent
+        const hostile = hexes.find((hid) =>
+          st.board!.hexes[hid].vertexIds.some((vid) => {
+            const b = st.board!.vertices[vid].building;
+            return b && b.playerId !== botId;
+          }),
+        );
+        this.handleAction(code, botId, { type: 'MOVE_ROBBER', hexId: hostile ?? hexes[0] });
+        return;
+      }
+
+      if (st.phase === 'ROBBER_STEAL') {
+        this.handleAction(code, botId, {
+          type: 'STEAL_RESOURCE',
+          targetPlayerId: st.stealCandidatePlayerIds[0],
+        });
+        return;
+      }
+
+      if (st.phase === 'MAIN' || st.phase === 'SPECIAL_BUILD') {
+        const cityV =
+          bot.citiesRemaining > 0 && hasResources(bot.resources, COSTS.city)
+            ? getValidCityVertices(st.board, botId)
+            : [];
+        const settV =
+          bot.settlementsRemaining > 0 && hasResources(bot.resources, COSTS.settlement)
+            ? getValidSettlementVertices(st.board, botId)
+            : [];
+        const roadE =
+          bot.roadsRemaining > 0 && hasResources(bot.resources, COSTS.road)
+            ? getValidRoadEdges(st.board, botId)
+            : [];
+
+        if (cityV.length > 0) {
+          this.handleAction(code, botId, { type: 'BUILD_CITY', vertexId: cityV[0] });
+        } else if (settV.length > 0) {
+          this.handleAction(code, botId, { type: 'BUILD_SETTLEMENT', vertexId: settV[0] });
+        } else if (roadE.length > 0) {
+          this.handleAction(code, botId, { type: 'BUILD_ROAD', edgeId: roadE[0] });
+        } else if (st.devDeck.length > 0 && hasResources(bot.resources, COSTS.dev_card)) {
+          this.handleAction(code, botId, { type: 'BUY_DEV_CARD' });
+        } else if (st.phase === 'SPECIAL_BUILD') {
+          this.handleAction(code, botId, { type: 'END_SPECIAL_BUILD' });
+        } else {
+          this.handleAction(code, botId, { type: 'END_TURN' });
+        }
+      }
+    } catch {
+      // Fallback end turn if bot hits edge case
+      try {
+        if (st.phase === 'SPECIAL_BUILD') this.handleAction(code, botId, { type: 'END_SPECIAL_BUILD' });
+        else if (st.phase === 'MAIN') this.handleAction(code, botId, { type: 'END_TURN' });
+      } catch {
+        // ignore
+      }
+    }
   }
 
   private computeDeadline(state: GameState): number | null {
@@ -235,7 +465,6 @@ export class RoomManager {
       const st = record.state;
       if (!st.turnDeadline || st.phase === 'LOBBY' || st.phase === 'GAME_OVER') continue;
 
-      // Auto-pause turn timer while a P2P trade offer is open
       if (st.tradeOffer) {
         st.turnDeadline += 1000;
         continue;
@@ -254,7 +483,6 @@ export class RoomManager {
           const sb = st.players[st.specialBuildPlayerIndex];
           this.handleAction(code, sb.id, { type: 'END_SPECIAL_BUILD' });
         } else {
-          // For setup/robber/discard give a gentle extension instead of random destructive moves
           st.turnDeadline = now + 30_000;
         }
       } catch {
