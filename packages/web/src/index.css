@@ -1,7 +1,7 @@
 @import "tailwindcss";
 
 :root {
-  --bg-canvas: #0d1e2e;
+  --bg-canvas: #0b1c2c;
   --bg-surface-1: #132638;
   --bg-surface-2: #1b344b;
   --border-hairline: rgba(255, 255, 255, 0.09);
@@ -18,7 +18,7 @@ body,
   height: 100%;
   margin: 0;
   padding: 0;
-  background: radial-gradient(circle at 50% 35%, #14314a 0%, #0d1e2e 55%, #091521 100%);
+  background: radial-gradient(circle at 50% 40%, #153957 0%, #0d2236 55%, #071422 100%);
   color: #f1f5f9;
   font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
 }
@@ -29,9 +29,9 @@ body,
 }
 
 .surface-card {
-  background: rgba(19, 38, 56, 0.92);
+  background: rgba(16, 33, 49, 0.92);
   border: 1px solid var(--border-hairline);
-  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.07), 0 10px 30px -10px rgba(0, 0, 0, 0.45);
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.08), 0 14px 36px -12px rgba(0, 0, 0, 0.55);
 }
 
 .btn-tactile {
@@ -39,25 +39,60 @@ body,
 }
 
 .btn-tactile:active:not(:disabled) {
-  transform: scale(0.97);
+  transform: scale(0.96);
+}
+
+.hand-card {
+  transition: transform 180ms var(--ease-out-expo), box-shadow 180ms ease;
 }
 
 @media (hover: hover) and (pointer: fine) {
+  .hand-card:hover {
+    transform: translateY(-6px) scale(1.03);
+  }
   .hex-interactive:hover {
-    filter: brightness(1.1);
+    filter: brightness(1.12);
+  }
+  .quick-slot {
+    opacity: 0;
+    transition: opacity 150ms ease;
+  }
+  .quick-slot:hover {
+    opacity: 0.92;
   }
 }
 
 .pulse-target {
-  animation: targetPulse 1.4s ease-in-out infinite;
+  animation: targetPulse 1.3s ease-in-out infinite;
 }
 
 @keyframes targetPulse {
-  0%, 100% { opacity: 0.72; }
+  0%, 100% { opacity: 0.65; }
   50% { opacity: 1; }
 }
 
-/* Custom thin scrollbars */
+.float-yield {
+  animation: floatYield 1.5s var(--ease-out-expo) forwards;
+}
+
+@keyframes floatYield {
+  0% { opacity: 0; transform: translateY(6px) scale(0.85); }
+  18% { opacity: 1; transform: translateY(-4px) scale(1.05); }
+  80% { opacity: 1; transform: translateY(-22px) scale(1); }
+  100% { opacity: 0; transform: translateY(-32px) scale(0.95); }
+}
+
+.reaction-pop {
+  animation: reactionPop 2.6s var(--ease-out-expo) forwards;
+}
+
+@keyframes reactionPop {
+  0% { opacity: 0; transform: translateY(6px) scale(0.9); }
+  12% { opacity: 1; transform: translateY(0) scale(1); }
+  85% { opacity: 1; transform: translateY(0) scale(1); }
+  100% { opacity: 0; transform: translateY(-6px) scale(0.95); }
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;

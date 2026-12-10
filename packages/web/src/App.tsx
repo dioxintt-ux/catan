@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   COSTS,
   emptyResources,
@@ -10,11 +10,13 @@ import {
   getValidSetupSettlementVertices,
   hasResources,
   RESOURCES,
+  totalResources,
   type BoardMode,
   type GameAction,
   type GameState,
   type PlayerColor,
   type PublicGameState,
+  type Resource,
 } from '@catan/engine';
 import { BoardSvg } from './components/BoardSvg';
 import { HomeView, LobbyView } from './components/LobbyView';
@@ -22,6 +24,10 @@ import { DevActionModal, DiscardModal, GameOverModal, StealModal } from './compo
 import { TradePanel } from './components/TradePanel';
 import { DEV_CARD_META, DiceFace, PLAYER_COLOR_HEX, RESOURCE_META, ResourceIcon, SoundIcon } from './icons';
 import { sound } from './sound';
+
+const Dice3DOverlay = React.lazy(() =>
+  import('./components/Dice3DOverlay').then((m) => ({ default: m.Dice3DOverlay })),
+);
 
 type BuildTool = 'none' | 'road' | 'settlement' | 'city';
 type SideTab = 'players' | 'trade' | 'dev' | 'log';
@@ -31,6 +37,15 @@ interface SessionInfo {
   token: string;
   playerId: string;
 }
+
+const REACTIONS: Array<{ id: string; label: string }> = [
+  { id: 'nice', label: 'Красиво' },
+  { id: 'lucky', label: 'Повезло' },
+  { id: 'ouch', label: 'Больно' },
+  { id: 'trade', label: 'Торг?' },
+  { id: 'hurry', label: 'Ходи!' },
+  { id: 'gg', label: 'ГГ' },
+];
 
 const SESSION_KEY = 'catan_session_v1';
 const NAME_KEY = 'catan_player_name';
@@ -46,6 +61,21 @@ function loadSession(urlRoom: string): SessionInfo | null {
     return null;
   }
 }
+
+const CostPips: React.FC<{ cost: Partial<Record<Resource, number>> }> = ({ cost }) => (
+  <span className="flex items-center gap-0.5 mt-0.5">
+    {RESOURCES.flatMap((r) =>
+      Array.from({ length: cost[r] ?? 0 }).map((_, idx) => (
+        <span
+          key={`${r}-${idx}`}
+          className="w-2 h-2 rounded-full border border-black/40"
+          style={{ backgroundColor: RESOURCE_META[r].color }}
+          title={RESOURCE_META[r].label}
+        />
+      )),
+    )}
+  </span>
+);
 
 export const App: React.FC = () => {
   const urlRoom = useMemo(() => {
@@ -63,6 +93,7 @@ export const App: React.FC = () => {
   const [devModal, setDevModal] = useState<{ kind: 'year_of_plenty' | 'monopoly'; cardId: string } | null>(null);
   const [muted, setMuted] = useState(() => sound.isMuted());
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [reactions, setReactions] = useState<Record<string, { label: string; ts: number }>>({});
 
   const wsRef = useRef<WebSocket | null>(null);
   const prevStateRef = useRef<PublicGameState | null>(null);
@@ -72,13 +103,11 @@ export const App: React.FC = () => {
     setTimeout(() => setToast((curr) => (curr === msg ? null : curr)), 3200);
   }, []);
 
-  // Tick every second for countdown timer
   useEffect(() => {
     const id = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(id);
   }, []);
 
-  // WebSocket lifecycle with auto-reconnect
   useEffect(() => {
     if (!session) return;
     let disposed = false;
@@ -100,10 +129,23 @@ export const App: React.FC = () => {
         try {
           const msg = JSON.parse(ev.data as string) as
             | { type: 'STATE'; state: PublicGameState }
+            | { type: 'REACTION'; playerId: string; reaction: string; ts: number }
             | { type: 'ERROR'; message: string };
           if (msg.type === 'STATE') {
             setState(msg.state);
             setError(null);
+          } else if (msg.type === 'REACTION') {
+            const label = REACTIONS.find((r) => r.id === msg.reaction)?.label ?? msg.reaction;
+            sound.playReaction();
+            setReactions((prev) => ({ ...prev, [msg.playerId]: { label, ts: msg.ts } }));
+            setTimeout(() => {
+              setReactions((prev) => {
+                if (prev[msg.playerId]?.ts !== msg.ts) return prev;
+                const copy = { ...prev };
+                delete copy[msg.playerId];
+                return copy;
+              });
+            }, 2600);
           } else if (msg.type === 'ERROR') {
             showToast(msg.message);
             if (msg.message.includes('не найдена') || msg.message.includes('токен')) {
@@ -113,7 +155,7 @@ export const App: React.FC = () => {
             }
           }
         } catch {
-          // ignore malformed frame
+          // ignore
         }
       };
 
@@ -134,7 +176,7 @@ export const App: React.FC = () => {
     };
   }, [session, showToast]);
 
-  // Sound cues on state transitions
+  // Studio sound cues on state transitions
   useEffect(() => {
     if (!state) return;
     const prev = prevStateRef.current;
@@ -146,11 +188,15 @@ export const App: React.FC = () => {
       return;
     }
     if (state.dice.totalRolls > prev.dice.totalRolls) {
+      sound.playDiceRoll();
       if (state.dice.lastRoll && state.dice.lastRoll[0] + state.dice.lastRoll[1] === 7) {
-        sound.playRobber();
-      } else {
-        sound.playDiceRoll();
+        setTimeout(() => sound.playRobber(), 850);
       }
+    }
+    const prevMe = prev.players.find((p) => p.id === state.viewerId);
+    const currMe = state.players.find((p) => p.id === state.viewerId);
+    if (prevMe?.resources && currMe?.resources && totalResources(currMe.resources) > totalResources(prevMe.resources)) {
+      setTimeout(() => sound.playCardDeal(), 450);
     }
     if (state.tradeOffer && !prev.tradeOffer) {
       sound.playTrade();
@@ -167,14 +213,29 @@ export const App: React.FC = () => {
     }
   }, [state]);
 
-  const sendAction = useCallback((action: GameAction) => {
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      showToast('Переподключение к серверу...');
-      return;
+  const sendAction = useCallback(
+    (action: GameAction) => {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        showToast('Переподключение к серверу...');
+        return;
+      }
+      ws.send(JSON.stringify({ type: 'ACTION', action }));
+    },
+    [showToast],
+  );
+
+  const handleAddBot = useCallback(() => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'ADD_BOT' }));
     }
-    ws.send(JSON.stringify({ type: 'ACTION', action }));
-  }, [showToast]);
+  }, []);
+
+  const sendReaction = useCallback((reaction: string) => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'REACTION', reaction }));
+    }
+  }, []);
 
   const handleCreate = async (name: string, mode: BoardMode) => {
     setLoading(true);
@@ -233,7 +294,6 @@ export const App: React.FC = () => {
     setState(null);
   };
 
-  // Compute interactive board targets for current player
   const actingIndex =
     state?.phase === 'SPECIAL_BUILD' && state.specialBuildPlayerIndex !== null
       ? state.specialBuildPlayerIndex
@@ -251,54 +311,58 @@ export const App: React.FC = () => {
     return map;
   }, [state]);
 
-  const { highlightVertices, highlightEdges, highlightHexes } = useMemo(() => {
-    if (!state || !state.board || !isMyTurn || !me) {
-      return { highlightVertices: [], highlightEdges: [], highlightHexes: [] };
-    }
-    if (state.phase === 'SETUP_FORWARD' || state.phase === 'SETUP_REVERSE') {
-      if (state.setupStep === 'settlement') {
+  const canBuildNow = isMyTurn && Boolean(state && (state.phase === 'MAIN' || state.phase === 'SPECIAL_BUILD'));
+
+  const { highlightVertices, highlightEdges, highlightHexes, quickRoadEdges, quickSettlementVertices, quickCityVertices } =
+    useMemo(() => {
+      const empty = {
+        highlightVertices: [] as number[],
+        highlightEdges: [] as number[],
+        highlightHexes: [] as number[],
+        quickRoadEdges: [] as number[],
+        quickSettlementVertices: [] as number[],
+        quickCityVertices: [] as number[],
+      };
+      if (!state || !state.board || !isMyTurn || !me) return empty;
+
+      if (state.phase === 'SETUP_FORWARD' || state.phase === 'SETUP_REVERSE') {
+        if (state.setupStep === 'settlement') {
+          return { ...empty, highlightVertices: getValidSetupSettlementVertices(state.board) };
+        }
         return {
-          highlightVertices: getValidSetupSettlementVertices(state.board),
-          highlightEdges: [],
-          highlightHexes: [],
+          ...empty,
+          highlightEdges:
+            state.lastPlacedSettlementVertexId !== null
+              ? getValidSetupRoadEdges(state.board, state.lastPlacedSettlementVertexId)
+              : [],
         };
       }
-      return {
-        highlightVertices: [],
-        highlightEdges:
-          state.lastPlacedSettlementVertexId !== null
-            ? getValidSetupRoadEdges(state.board, state.lastPlacedSettlementVertexId)
-            : [],
-        highlightHexes: [],
-      };
-    }
-    if (state.phase === 'ROBBER_MOVE') {
-      return {
-        highlightVertices: [],
-        highlightEdges: [],
-        highlightHexes: getValidRobberHexes(state as unknown as GameState, me.id),
-      };
-    }
-    if (state.phase === 'ROAD_BUILDING_PLACE') {
-      return {
-        highlightVertices: [],
-        highlightEdges: getValidRoadEdges(state.board, me.id),
-        highlightHexes: [],
-      };
-    }
-    if (state.phase === 'MAIN' || state.phase === 'SPECIAL_BUILD') {
-      if (buildTool === 'road') {
-        return { highlightVertices: [], highlightEdges: getValidRoadEdges(state.board, me.id), highlightHexes: [] };
+      if (state.phase === 'ROBBER_MOVE') {
+        return { ...empty, highlightHexes: getValidRobberHexes(state as unknown as GameState, me.id) };
       }
-      if (buildTool === 'settlement') {
-        return { highlightVertices: getValidSettlementVertices(state.board, me.id), highlightEdges: [], highlightHexes: [] };
+      if (state.phase === 'ROAD_BUILDING_PLACE') {
+        return { ...empty, highlightEdges: getValidRoadEdges(state.board, me.id) };
       }
-      if (buildTool === 'city') {
-        return { highlightVertices: getValidCityVertices(state.board, me.id), highlightEdges: [], highlightHexes: [] };
+      if (state.phase === 'MAIN' || state.phase === 'SPECIAL_BUILD') {
+        if (buildTool === 'road') return { ...empty, highlightEdges: getValidRoadEdges(state.board, me.id) };
+        if (buildTool === 'settlement') return { ...empty, highlightVertices: getValidSettlementVertices(state.board, me.id) };
+        if (buildTool === 'city') return { ...empty, highlightVertices: getValidCityVertices(state.board, me.id) };
+
+        // 1-click hover ghost building when no explicit tool is active
+        return {
+          ...empty,
+          quickRoadEdges:
+            me.roadsRemaining > 0 && hasResources(myHand, COSTS.road) ? getValidRoadEdges(state.board, me.id) : [],
+          quickSettlementVertices:
+            me.settlementsRemaining > 0 && hasResources(myHand, COSTS.settlement)
+              ? getValidSettlementVertices(state.board, me.id)
+              : [],
+          quickCityVertices:
+            me.citiesRemaining > 0 && hasResources(myHand, COSTS.city) ? getValidCityVertices(state.board, me.id) : [],
+        };
       }
-    }
-    return { highlightVertices: [], highlightEdges: [], highlightHexes: [] };
-  }, [state, isMyTurn, me, buildTool]);
+      return empty;
+    }, [state, isMyTurn, me, buildTool, myHand]);
 
   const handleVertexClick = useCallback(
     (vertexId: number) => {
@@ -333,6 +397,16 @@ export const App: React.FC = () => {
     [state, buildTool, sendAction],
   );
 
+  const handleQuickBuild = useCallback(
+    (kind: 'road' | 'settlement' | 'city', id: number) => {
+      sound.playWoodPlace();
+      if (kind === 'road') sendAction({ type: 'BUILD_ROAD', edgeId: id });
+      else if (kind === 'settlement') sendAction({ type: 'BUILD_SETTLEMENT', vertexId: id });
+      else sendAction({ type: 'BUILD_CITY', vertexId: id });
+    },
+    [sendAction],
+  );
+
   const handleHexClick = useCallback(
     (hexId: number) => {
       sound.playRobber();
@@ -355,12 +429,11 @@ export const App: React.FC = () => {
   }
 
   if (state.phase === 'LOBBY') {
-    return <LobbyView state={state} onAction={sendAction} onLeave={handleLeave} />;
+    return <LobbyView state={state} onAction={sendAction} onAddBot={handleAddBot} onLeave={handleLeave} />;
   }
 
   const secondsLeft = state.turnDeadline ? Math.max(0, Math.ceil((state.turnDeadline - nowMs) / 1000)) : null;
   const lastRollSum = state.dice.lastRoll ? state.dice.lastRoll[0] + state.dice.lastRoll[1] : null;
-  const canBuildNow = isMyTurn && (state.phase === 'MAIN' || state.phase === 'SPECIAL_BUILD');
   const mustDiscard = state.phase === 'DISCARD' && state.pendingDiscardPlayerIds.includes(state.viewerId);
   const mustSteal = state.phase === 'ROBBER_STEAL' && isMyTurn;
 
@@ -377,16 +450,21 @@ export const App: React.FC = () => {
     if (state.phase === 'ROBBER_MOVE') return isMyTurn ? 'Переставьте разбойника на другой гекс' : `${actingPlayer?.name} двигает разбойника`;
     if (state.phase === 'ROBBER_STEAL') return isMyTurn ? 'Выберите игрока для кражи карты' : `${actingPlayer?.name} выбирает цель`;
     if (state.phase === 'ROAD_BUILDING_PLACE') return isMyTurn ? `Поставьте бесплатную дорогу (осталось ${state.roadBuildingRemaining})` : `${actingPlayer?.name} строит дороги`;
-    if (state.phase === 'SPECIAL_BUILD') return isMyTurn ? 'Спецстроительство: стройте или пропустите' : `Спецстроительство: ${actingPlayer?.name}`;
-    return isMyTurn ? 'Ваш ход: стройте, торгуйте или завершите ход' : `Ходит ${actingPlayer?.name}`;
+    if (state.phase === 'SPECIAL_BUILD') return isMyTurn ? 'Спецстроительство: стройте или жмите Готово' : `Спецстроительство: ${actingPlayer?.name}`;
+    return isMyTurn ? 'Ваш ход: наводите прямо на поле или выберите действие' : `Ходит ${actingPlayer?.name}`;
   })();
 
   const myDevCards = (me?.devCards ?? []).filter((c) => !c.played);
 
   return (
     <div className="h-full flex flex-col overflow-hidden">
+      {/* 3D Rolling Dice Overlay (lazy loaded) */}
+      <Suspense fallback={null}>
+        <Dice3DOverlay roll={state.dice.lastRoll} rollCount={state.dice.totalRolls} />
+      </Suspense>
+
       {/* Top Bar */}
-      <header className="shrink-0 h-12 px-3 sm:px-4 border-b border-white/10 bg-slate-950/60 backdrop-blur-md flex items-center justify-between gap-2">
+      <header className="shrink-0 h-12 px-3 sm:px-4 border-b border-white/10 bg-slate-950/65 backdrop-blur-md flex items-center justify-between gap-2">
         <div className="flex items-center gap-2.5 min-w-0">
           <span className="font-mono text-xs font-bold px-2 py-0.5 rounded bg-slate-800 text-amber-300 border border-white/10">
             {state.roomCode}
@@ -404,7 +482,6 @@ export const App: React.FC = () => {
                     ? 'bg-rose-500/20 border-rose-400/50 text-rose-200'
                     : 'bg-slate-800 border-white/10 text-slate-200'
               }`}
-              title={state.tradeOffer ? 'Таймер на паузе во время торга' : 'Таймер хода'}
             >
               {state.tradeOffer ? `Пауза ${secondsLeft}с` : `${secondsLeft}с`}
             </span>
@@ -419,25 +496,31 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      {/* Main Content: Board + Right Sidebar */}
+      {/* Main Content */}
       <div className="flex-1 min-h-0 flex flex-col lg:flex-row">
         {/* Board Canvas */}
-        <main className="flex-1 min-h-0 relative flex items-center justify-center p-2 sm:p-4 overflow-hidden">
+        <main className="flex-1 min-h-0 relative flex items-center justify-center p-1 sm:p-3 overflow-hidden">
           {state.board && (
             <BoardSvg
               board={state.board}
               playerColors={playerColors}
+              myColor={me?.color ?? 'red'}
               lastRollSum={lastRollSum}
+              rollCount={state.dice.totalRolls}
               highlightVertices={highlightVertices}
               highlightEdges={highlightEdges}
               highlightHexes={highlightHexes}
+              quickRoadEdges={quickRoadEdges}
+              quickSettlementVertices={quickSettlementVertices}
+              quickCityVertices={quickCityVertices}
               onVertexClick={handleVertexClick}
               onEdgeClick={handleEdgeClick}
               onHexClick={handleHexClick}
+              onQuickBuild={handleQuickBuild}
             />
           )}
 
-          {/* Floating Dice Indicator */}
+          {/* Last Dice Widget */}
           {state.dice.lastRoll && (
             <div className="absolute top-3 left-3 flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-950/75 border border-white/10 backdrop-blur-sm">
               <DiceFace value={state.dice.lastRoll[0]} className="w-7 h-7" />
@@ -454,8 +537,8 @@ export const App: React.FC = () => {
           )}
         </main>
 
-        {/* Side Panel (Players / Trade / Dev Cards / Log) */}
-        <aside className="lg:w-84 xl:w-92 shrink-0 border-t lg:border-t-0 lg:border-l border-white/10 bg-slate-950/55 flex flex-col max-h-[38vh] lg:max-h-none">
+        {/* Side Panel */}
+        <aside className="lg:w-84 xl:w-92 shrink-0 border-t lg:border-t-0 lg:border-l border-white/10 bg-slate-950/60 flex flex-col max-h-[36vh] lg:max-h-none">
           <div className="grid grid-cols-4 gap-1 p-1.5 border-b border-white/10 shrink-0">
             {([
               ['players', 'Игроки'],
@@ -485,15 +568,22 @@ export const App: React.FC = () => {
                 {state.players.map((p, idx) => {
                   const isActing = idx === actingIndex;
                   const c = PLAYER_COLOR_HEX[p.color];
+                  const react = reactions[p.id];
                   return (
                     <div
                       key={p.id}
-                      className={`p-2.5 rounded-xl border transition-colors ${
-                        isActing
-                          ? 'bg-amber-500/12 border-amber-400/50'
-                          : 'bg-slate-900/65 border-white/10'
+                      className={`relative p-2.5 rounded-xl border transition-colors ${
+                        isActing ? 'bg-amber-500/12 border-amber-400/50' : 'bg-slate-900/65 border-white/10'
                       }`}
                     >
+                      {react && (
+                        <div
+                          key={react.ts}
+                          className="reaction-pop absolute -top-2.5 right-3 px-2.5 py-0.5 rounded-full bg-amber-400 text-slate-950 font-extrabold text-[11px] shadow-md"
+                        >
+                          {react.label}
+                        </div>
+                      )}
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2 min-w-0">
                           <span className="w-3 h-3 rounded-full shrink-0" style={{ backgroundColor: c.fill }} />
@@ -513,19 +603,31 @@ export const App: React.FC = () => {
                         <span>Рыцари: <strong className="text-slate-200">{p.knightsPlayed}</strong></span>
                         <span>Тракт: <strong className="text-slate-200">{p.longestRoadLength}</strong></span>
                         {p.hasLongestRoad && (
-                          <span className="px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-200 font-semibold">
-                            Тракт +2
-                          </span>
+                          <span className="px-1.5 rounded bg-amber-500/20 text-amber-200 font-semibold">Тракт +2</span>
                         )}
                         {p.hasLargestArmy && (
-                          <span className="px-1.5 py-0.2 rounded bg-sky-500/20 text-sky-200 font-semibold">
-                            Армия +2
-                          </span>
+                          <span className="px-1.5 rounded bg-sky-500/20 text-sky-200 font-semibold">Армия +2</span>
                         )}
                       </div>
                     </div>
                   );
                 })}
+
+                {/* Quick Table Reactions */}
+                <div className="pt-2 border-t border-white/10">
+                  <div className="text-[11px] text-slate-400 mb-1.5">Быстрые реакции</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {REACTIONS.map((r) => (
+                      <button
+                        key={r.id}
+                        onClick={() => sendReaction(r.id)}
+                        className="px-2.5 py-1 rounded-lg bg-slate-800/80 hover:bg-slate-700 border border-white/10 text-[11px] font-medium text-slate-200 btn-tactile"
+                      >
+                        {r.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
             )}
 
@@ -598,31 +700,40 @@ export const App: React.FC = () => {
         </aside>
       </div>
 
-      {/* Bottom Action & Hand Dock */}
-      <footer className="shrink-0 border-t border-white/10 bg-slate-950/80 backdrop-blur-md px-3 py-2 flex flex-wrap items-center justify-between gap-2">
-        {/* My Hand Resources */}
+      {/* Bottom Dock: Illustrated Resource Cards + Visual Build Buttons */}
+      <footer className="shrink-0 border-t border-white/10 bg-slate-950/85 backdrop-blur-md px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+        {/* Illustrated Hand Cards */}
         <div className="flex items-center gap-1.5">
-          {RESOURCES.map((r) => (
-            <div
-              key={r}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-white/10"
-              style={{ backgroundColor: RESOURCE_META[r].bg }}
-              title={RESOURCE_META[r].label}
-            >
-              <span style={{ color: RESOURCE_META[r].color }}>
-                <ResourceIcon resource={r} className="w-4 h-4" />
-              </span>
-              <span className="text-sm font-extrabold text-white tabular-nums">{myHand[r]}</span>
-            </div>
-          ))}
+          {RESOURCES.map((r) => {
+            const qty = myHand[r];
+            return (
+              <div
+                key={r}
+                className={`hand-card relative w-12 h-15 sm:w-14 sm:h-16 rounded-xl overflow-hidden border flex flex-col items-center justify-between p-1.5 select-none ${
+                  qty > 0 ? 'border-amber-200/40 shadow-md' : 'border-white/10 opacity-45'
+                }`}
+                style={{
+                  backgroundImage: `linear-gradient(180deg, rgba(10,20,30,0.25) 0%, rgba(10,20,30,0.82) 100%), url(/tiles/${r}.webp)`,
+                  backgroundSize: 'cover',
+                  backgroundPosition: 'center',
+                }}
+                title={RESOURCE_META[r].label}
+              >
+                <span style={{ color: RESOURCE_META[r].color }}>
+                  <ResourceIcon resource={r} className="w-4 h-4 drop-shadow" />
+                </span>
+                <span className="text-base font-black text-white leading-none tabular-nums drop-shadow">{qty}</span>
+              </div>
+            );
+          })}
         </div>
 
-        {/* Build & Turn Buttons */}
+        {/* Visual Build & Turn Controls */}
         <div className="flex flex-wrap items-center gap-1.5">
           {isMyTurn && state.phase === 'ROLL' && (
             <button
               onClick={() => sendAction({ type: 'ROLL_DICE' })}
-              className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-sm btn-tactile"
+              className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-sm shadow-lg btn-tactile"
             >
               Бросить кубики
             </button>
@@ -633,49 +744,65 @@ export const App: React.FC = () => {
               <button
                 disabled={!hasResources(myHand, COSTS.road) || (me?.roadsRemaining ?? 0) <= 0}
                 onClick={() => setBuildTool((t) => (t === 'road' ? 'none' : 'road'))}
-                className={`px-3 py-2 rounded-xl text-xs font-bold border btn-tactile disabled:opacity-35 ${
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold border flex flex-col items-center btn-tactile disabled:opacity-35 ${
                   buildTool === 'road'
                     ? 'bg-amber-500 text-slate-950 border-amber-300'
-                    : 'bg-slate-800 hover:bg-slate-700 text-slate-100 border-white/10'
+                    : 'bg-slate-800/90 hover:bg-slate-700 text-slate-100 border-white/10'
                 }`}
-                title="1 Лес + 1 Глина"
+                title="Дорога: 1 Лес + 1 Глина"
               >
-                Дорога
+                <svg viewBox="0 0 24 14" className="w-6 h-3.5">
+                  <line x1="3" y1="11" x2="21" y2="3" stroke="currentColor" strokeWidth="3.5" strokeLinecap="round" />
+                </svg>
+                <CostPips cost={COSTS.road} />
               </button>
+
               <button
                 disabled={!hasResources(myHand, COSTS.settlement) || (me?.settlementsRemaining ?? 0) <= 0}
                 onClick={() => setBuildTool((t) => (t === 'settlement' ? 'none' : 'settlement'))}
-                className={`px-3 py-2 rounded-xl text-xs font-bold border btn-tactile disabled:opacity-35 ${
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold border flex flex-col items-center btn-tactile disabled:opacity-35 ${
                   buildTool === 'settlement'
                     ? 'bg-amber-500 text-slate-950 border-amber-300'
-                    : 'bg-slate-800 hover:bg-slate-700 text-slate-100 border-white/10'
+                    : 'bg-slate-800/90 hover:bg-slate-700 text-slate-100 border-white/10'
                 }`}
-                title="1 Лес + 1 Глина + 1 Овца + 1 Зерно"
+                title="Поселение: 1 Лес + 1 Глина + 1 Овца + 1 Зерно"
               >
-                Поселение
+                <svg viewBox="0 0 20 16" className="w-5 h-3.5">
+                  <polygon points="10,1 18,7 18,15 2,15 2,7" fill="currentColor" />
+                </svg>
+                <CostPips cost={COSTS.settlement} />
               </button>
+
               <button
                 disabled={!hasResources(myHand, COSTS.city) || (me?.citiesRemaining ?? 0) <= 0}
                 onClick={() => setBuildTool((t) => (t === 'city' ? 'none' : 'city'))}
-                className={`px-3 py-2 rounded-xl text-xs font-bold border btn-tactile disabled:opacity-35 ${
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold border flex flex-col items-center btn-tactile disabled:opacity-35 ${
                   buildTool === 'city'
                     ? 'bg-amber-500 text-slate-950 border-amber-300'
-                    : 'bg-slate-800 hover:bg-slate-700 text-slate-100 border-white/10'
+                    : 'bg-slate-800/90 hover:bg-slate-700 text-slate-100 border-white/10'
                 }`}
-                title="2 Зерна + 3 Руды"
+                title="Город: 2 Зерна + 3 Руды"
               >
-                Город
+                <svg viewBox="0 0 22 18" className="w-5 h-3.5">
+                  <polygon points="2,17 2,7 8,7 8,3 14,0 20,5 20,17" fill="currentColor" />
+                </svg>
+                <CostPips cost={COSTS.city} />
               </button>
+
               <button
                 disabled={!hasResources(myHand, COSTS.dev_card) || state.devDeckCount <= 0}
                 onClick={() => {
                   setBuildTool('none');
                   sendAction({ type: 'BUY_DEV_CARD' });
                 }}
-                className="px-3 py-2 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-100 border border-white/10 disabled:opacity-35 btn-tactile"
-                title="1 Овца + 1 Зерно + 1 Руда"
+                className="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-800/90 hover:bg-slate-700 text-slate-100 border border-white/10 flex flex-col items-center disabled:opacity-35 btn-tactile"
+                title="Карта развития: 1 Овца + 1 Зерно + 1 Руда"
               >
-                +Карта
+                <svg viewBox="0 0 18 16" className="w-4.5 h-3.5" fill="none" stroke="currentColor" strokeWidth="1.8">
+                  <rect x="3" y="1.5" width="12" height="13" rx="2" />
+                  <path d="M9 5v6M6 8h6" />
+                </svg>
+                <CostPips cost={COSTS.dev_card} />
               </button>
             </>
           )}
@@ -686,7 +813,7 @@ export const App: React.FC = () => {
                 setBuildTool('none');
                 sendAction({ type: 'END_TURN' });
               }}
-              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs sm:text-sm btn-tactile"
+              className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs sm:text-sm btn-tactile"
             >
               Конец хода
             </button>
@@ -698,7 +825,7 @@ export const App: React.FC = () => {
                 setBuildTool('none');
                 sendAction({ type: 'END_SPECIAL_BUILD' });
               }}
-              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs sm:text-sm btn-tactile"
+              className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs sm:text-sm btn-tactile"
             >
               Готово
             </button>
