@@ -312,14 +312,15 @@ export const BoardSvg: React.FC<BoardSvgProps> = React.memo(
                 ) : null,
               )}
 
-            {/* Placed roads with 3D bevel */}
+            {/* Placed roads with 3D bevel (no objectBoundingBox filter so vertical roads never clip!) */}
             {board.edges.map((edge) => {
               if (!edge.roadPlayerId) return null;
               const v1 = board.vertices[edge.vertexIds[0]];
               const v2 = board.vertices[edge.vertexIds[1]];
               const c = PLAYER_COLOR_HEX[playerColors[edge.roadPlayerId] ?? 'white'];
               return (
-                <g key={`road-${edge.id}`} pointerEvents="none" filter="url(#piece-shadow)">
+                <g key={`road-${edge.id}`} pointerEvents="none">
+                  <line x1={v1.x} y1={v1.y + 2.5} x2={v2.x} y2={v2.y + 2.5} stroke="rgba(0,0,0,0.45)" strokeWidth="11.5" strokeLinecap="round" />
                   <line x1={v1.x} y1={v1.y} x2={v2.x} y2={v2.y} stroke={c.stroke} strokeWidth="11" strokeLinecap="round" />
                   <line x1={v1.x} y1={v1.y} x2={v2.x} y2={v2.y} stroke={c.fill} strokeWidth="7" strokeLinecap="round" />
                   <line
